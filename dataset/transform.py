@@ -50,10 +50,9 @@ def resize_certain(img, ratio_range):
 
 def resize(img, mask, ratio_range):
     w, h = img.size
-    long_side = random.randint(int(max(h, w) * ratio_range[0]), int(max(h, w) * ratio_range[1]))
-
-    if h > w:
-        oh = long_side
+    long_side = random.randint(int(max(h, w) * ratio_range[0]), int(max(h, w) * ratio_range[1])) # ratio range[0]을 곱한 값과 ratio range[1]을 곱한 값 사이의 정수값 중 하나를 long_side로 정의
+    if h > w: # 세로가 가로보다 길면
+        oh = long_side # 높이는 long_side 랜덤 정수값
         ow = int(1.0 * w * long_side / h + 0.5)
     else:
         ow = long_side
@@ -72,22 +71,25 @@ def blur(img, p=0.5):
 
 
 def obtain_cutmix_box(img_size, p=0.5, size_min=0.02, size_max=0.4, ratio_1=0.3, ratio_2=1/0.3):
-    mask = torch.zeros(img_size, img_size)
-    if random.random() > p:
+    mask = torch.zeros(img_size, img_size) # img(h,w) 정사각형크기의 0으로 된 mask tensor
+    if random.random() > p: # 확률에 따른 mask반환, 값이 p보다 크면 제로마스크 리턴
         return mask
-
+    
+    # 면적비율 크기
+    # ?? 0.02~0.4 사이의 균등분포값을 랜덤으로 img size * img size값에 곱한 값 크기
     size = np.random.uniform(size_min, size_max) * img_size * img_size
     while True:
-        ratio = np.random.uniform(ratio_1, ratio_2)
-        cutmix_w = int(np.sqrt(size / ratio))
-        cutmix_h = int(np.sqrt(size * ratio))
-        x = np.random.randint(0, img_size)
-        y = np.random.randint(0, img_size)
+        ratio = np.random.uniform(ratio_1, ratio_2) # 0.3 ~ 3.33333... 값 사이의 균등분포값
+        cutmix_w = int(np.sqrt(size / ratio)) # 자를 박스 width, int값으로 floor
+        cutmix_h = int(np.sqrt(size * ratio)) # 자를 박스 height, int값으로 floor
+        # 좌표 무작위 선택
+        x = np.random.randint(0, img_size) # 0 ~ img_size-1 사이의 x축값
+        y = np.random.randint(0, img_size) # 0 ~ img_size-1 사이의 y축값
 
-        if x + cutmix_w <= img_size and y + cutmix_h <= img_size:
+        if x + cutmix_w <= img_size and y + cutmix_h <= img_size: # 자를박스의 width,height가 img_size를 넘지않으면 종료(자를영역찾으면 다음으로 넘어감)
             break
 
-    mask[y:y + cutmix_h, x:x + cutmix_w] = 1
+    mask[y:y + cutmix_h, x:x + cutmix_w] = 1 # mask의 y축값 ~ y+ bbox height까지, x축값 ~ x+ bbox width까지를 1로 채움
 
     return mask
 

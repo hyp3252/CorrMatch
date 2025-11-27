@@ -1,5 +1,5 @@
 import numpy as np
-import logging
+import logging # 파이썬 표준 로깅 모듈
 import os
 
 
@@ -97,24 +97,40 @@ def intersectionAndUnion(output, target, K, ignore_index=255):
     area_union = area_output + area_target - area_intersection
     return area_intersection, area_union, area_target
 
+##### logging을 쓰는 이유 #####
+
+# 출력부분 : 레벨별 메시지 (debug, info, warning, error, critical)
+# 콘솔부분 : 파일, 터미널, 네트워크 등 여러곳에 기록 가능
+# 일괄 제어 : 로그 포맷, 출력 레벨 정의 가능
+# 실무 : 실무용 디버깅, 모니터링 적합
+
+
+# logging.basicConfig(level=logging.INFO)
+
+# logging.debug()
+# logging.info()
+# logging.warning()
+# logging.error()
+# logging.critical()
+
+#############################
 
 logs = set()
-
 
 def init_log(name, level=logging.INFO):
     if (name, level) in logs:
         return
     logs.add((name, level))
-    logger = logging.getLogger(name)
-    logger.setLevel(level)
-    ch = logging.StreamHandler()
-    ch.setLevel(level)
-    if "SLURM_PROCID" in os.environ:
-        rank = int(os.environ["SLURM_PROCID"])
-        logger.addFilter(lambda record: rank == 0)
+    logger = logging.getLogger(name) # logger 객체 생성
+    logger.setLevel(level) # 로그 레벨 설정, INFO, DEBUG 등
+    ch = logging.StreamHandler() # 콘솔에 로그를 찍기위함
+    ch.setLevel(level) # 핸들러도 동일한 로그 레벨
+    if "SLURM_PROCID" in os.environ: # SLURM_PROCID 환경변수가 있으면 현재 분산 학습 환경에서 실행 중이라고 판단
+        rank = int(os.environ["SLURM_PROCID"]) # 
+        logger.addFilter(lambda record: rank == 0) # rank==0인 프로세스만 출력하도록 
     else:
         rank = 0
-    format_str = "[%(asctime)s][%(levelname)8s] %(message)s"
+    format_str = "[%(asctime)s][%(levelname)8s] %(message)s" # 현재시간, 로그레벨, 메시지 내용
     formatter = logging.Formatter(format_str)
     ch.setFormatter(formatter)
     logger.addHandler(ch)

@@ -26,20 +26,25 @@ from util.ohem import ProbOhemCrossEntropy2d
 from util.utils import count_params, init_log
 from util.dist_helper import setup_distributed
 from util.thresh_helper import ThreshController
-from einops import rearrange
+from einops import rearrange # tensor들을 간결하게 transpose
 import random
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
+# os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+
+############## path 설정 argparser ##############
 
 parser = argparse.ArgumentParser(description='Semi-Supervised Semantic Segmentation')
-parser.add_argument('--config', type=str, required=True)
-parser.add_argument('--labeled-id-path', type=str, required=True)
-parser.add_argument('--unlabeled-id-path', type=str, required=True)
-parser.add_argument('--save-path', type=str, required=True)
+parser.add_argument('--config', type=str, default='/home/dev/CorrMatch/configs/cityscapes.yaml')
+parser.add_argument('--labeled_id_path', type=str, default='/home/dev/CorrMatch/partitions/cityscapes/1_4/labeled.txt')
+parser.add_argument('--unlabeled_id_path', type=str, default='/home/dev/CorrMatch/partitions/cityscapes/1_4/unlabeled.txt')
+parser.add_argument('--save_path', type=str, default='/home/dev/weights')
 parser.add_argument('--local_rank', default=0, type=int)
-parser.add_argument('--port', default=None, type=int)
+parser.add_argument('--port', default=0, type=int)
 
 
+
+################ SEED 설정 ###############
 def init_seeds(seed=0, cuda_deterministic=False):
     random.seed(seed)
     np.random.seed(seed)
@@ -53,16 +58,18 @@ def init_seeds(seed=0, cuda_deterministic=False):
         cudnn.deterministic = False
         cudnn.benchmark = True
 
+################### 파이선 main 실행 함수 시작 ####################3
+# region - main
 
 def main():
-    args = parser.parse_args()
+    args = parser.parse_args() # arg parser 정의
 
-    cfg = yaml.load(open(args.config, "r"), Loader=yaml.Loader)
+    cfg = yaml.load(open(args.config, "r"), Loader=yaml.Loader) # yaml 파일 로드 (config 옵션 쉽게 꺼내쓰기 위함)
 
-    logger = init_log('global', logging.INFO)
+    logger = init_log('global', logging.INFO) # 
     logger.propagate = 0
 
-    rank, word_size = setup_distributed(port=args.port)
+    rank, world_size = setup_distributed(port=args.port)
 
     if rank == 0:
         logger.info('{}\n'.format(pprint.pformat(cfg)))
@@ -71,25 +78,26 @@ def main():
         os.makedirs(args.save_path, exist_ok=True)
     init_seeds(0, False)
 
-    model = DeepLabV3Plus(cfg)
+    model = DeepLabV3Plus(cfg) # 모델 정의 여기서는 deeplabv3+ 모델을 default로
     # sam = sam_model_registry["vit_b"](checkpoint="sam/checkpoints/sam_vit_b.pth")
     # sam.cuda()
 
     if rank == 0:
         logger.info('Total params: {:.1f}M\n'.format(count_params(model)))
 
-    optimizer = SGD([{'params': model.backbone.parameters(), 'lr': cfg['lr']},
+    optimizer = SGD([{'params': model.backbone.parameters(), 'lr': cfg['lr']}, # 옵티마이저 하이퍼파라미터 세팅
                      {'params': [param for name, param in model.named_parameters() if 'backbone' not in name],
                       'lr': cfg['lr'] * cfg['lr_multi']}], lr=cfg['lr'], momentum=0.9, weight_decay=1e-4)
 
-    local_rank = int(os.environ["LOCAL_RANK"])
-    model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model) # global하게 모든 mini-batch 통합하여 평균 분산 계산
     model.cuda()
-
-    model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local_rank],
+    
+    if world_size > 1:
+        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local_rank],
                                                       output_device=local_rank, find_unused_parameters=False)
 
-    if cfg['criterion']['name'] == 'CELoss':
+    if cfg['criterion']['name'] == 'CELoss': # Cross Entropy Loss 사용
         criterion_l = nn.CrossEntropyLoss(**cfg['criterion']['kwargs']).cuda(local_rank)
     elif cfg['criterion']['name'] == 'OHEM':
         criterion_l = ProbOhemCrossEntropy2d(**cfg['criterion']['kwargs']).cuda(local_rank)
@@ -98,27 +106,39 @@ def main():
 
     criterion_u = nn.CrossEntropyLoss(reduction='none').cuda(local_rank)
     criterion_kl = nn.KLDivLoss(reduction='none').cuda(local_rank)
-
+    # region - Dataset
     trainset_u = SemiDataset(cfg['dataset'], cfg['data_root'], 'train_u',
-                             cfg['crop_size'], args.unlabeled_id_path)
-    trainset_l = SemiDataset(cfg['dataset'], cfg['data_root'], 'train_l',
+                             cfg['crop_size'], args.unlabeled_id_path) # unlabeled 데이터
+    trainset_l = SemiDataset(cfg['dataset'], cfg['data_root'], 'train_l', # labeling 데이터
                              cfg['crop_size'], args.labeled_id_path, nsample=len(trainset_u.ids))
     valset = SemiDataset(cfg['dataset'], cfg['data_root'], 'val')
 
-    trainsampler_l = torch.utils.data.distributed.DistributedSampler(trainset_l)
-    trainloader_l = DataLoader(trainset_l, batch_size=cfg['batch_size'],
-                               pin_memory=False, num_workers=4, drop_last=True, sampler=trainsampler_l)
-    trainsampler_u = torch.utils.data.distributed.DistributedSampler(trainset_u)
-    trainloader_u = DataLoader(trainset_u, batch_size=cfg['batch_size'],
-                               pin_memory=False, num_workers=4, drop_last=True, sampler=trainsampler_u)
-    valsampler = torch.utils.data.distributed.DistributedSampler(valset)
-    valloader = DataLoader(valset, batch_size=1, pin_memory=True, num_workers=4,
-                           drop_last=False, sampler=valsampler)
 
+    # labeled 데이터셋 로더와 unlabeled 데이터셋 로더, valid 데이터셋 로더 정의
+    # region - 고쳐야할곳
+    
+    use_ddp = torch.distributed.is_available() and torch.distributed.is_initialized()
+    trainsampler_l = torch.utils.data.distributed.DistributedSampler(trainset_l) if use_ddp else None
+    # trainsampler_l = torch.utils.data.distributed.DistributedSampler(trainset_l) # gpu분산학습을 위함
+    
+    # region - 데이터로더
+    trainloader_l = DataLoader(trainset_l, batch_size=cfg['batch_size'],
+                               pin_memory=True, num_workers=10, drop_last=True, sampler=trainsampler_l)
+    trainsampler_u = torch.utils.data.distributed.DistributedSampler(trainset_u) if use_ddp else None
+    trainloader_u = DataLoader(trainset_u, batch_size=cfg['batch_size'],
+                               pin_memory=True, num_workers=10, drop_last=True, sampler=trainsampler_u)
+    valsampler = torch.utils.data.distributed.DistributedSampler(valset) if use_ddp else None
+    valloader = DataLoader(valset, batch_size=1, pin_memory=True, num_workers=10,
+                           drop_last=False, sampler=valsampler)
+    
+    # iterations 설정 ==> unlabeled 배치사이즈 * 에폭수
     total_iters = len(trainloader_u) * cfg['epochs']
     previous_best = 0.0
     thresh_controller = ThreshController(nclass=21, momentum=0.999, thresh_init=cfg['thresh_init'])
 
+
+    ################### train loop ########################################
+    # region - Train
     for epoch in range(cfg['epochs']):
         if rank == 0:
             logger.info('===========> Epoch: {:}, LR: {:.4f}, Previous best: {:.2f}'.format(
@@ -128,18 +148,19 @@ def main():
         total_loss_kl = 0.0
         total_loss_corr_ce, total_loss_corr_u = 0.0, 0.0
         total_mask_ratio = 0.0
-
-        trainloader_l.sampler.set_epoch(epoch)
-        trainloader_u.sampler.set_epoch(epoch)
-
+        if use_ddp:
+            trainloader_l.sampler.set_epoch(epoch) # epoch마다 shuffle seed 바꾸기 위한 작업
+            trainloader_u.sampler.set_epoch(epoch)
+        
+        # loader에 labeled 데이터로더, unlabeled cutmixed 데이터로더, unlabeled 데이터 로더
         loader = zip(trainloader_l, trainloader_u, trainloader_u)
 
-        if rank == 0:
-            tbar = tqdm(total=len(trainloader_l))
+        if rank == 0: # gpu rank 0일때
+            tbar = tqdm(total=len(trainloader_l)) # tqdm bar로 표시
 
-        for i, ((img_x, mask_x),
-                (img_u_w, img_u_s1, _, ignore_mask, cutmix_box1, _),
-                (img_u_w_mix, img_u_s1_mix, _, ignore_mask_mix, _, _)) in enumerate(loader):
+        for i, ((img_x, mask_x), # trainloader_l
+                (img_u_w, img_u_s1, _, ignore_mask, cutmix_box1, _), # trainloader_u_cutmixed
+                (img_u_w_mix, img_u_s1_mix, _, ignore_mask_mix, _, _)) in enumerate(loader): # trainloader_u
 
             img_x, mask_x = img_x.cuda(), mask_x.cuda()
             img_u_w = img_u_w.cuda()
@@ -149,41 +170,47 @@ def main():
             img_u_s1_mix = img_u_s1_mix.cuda()
             ignore_mask_mix = ignore_mask_mix.cuda()
             b, c, h, w = img_x.shape
-
+            
+            ######### ????? loop #############
             with torch.no_grad():
                 model.eval()
-                res_u_w_mix = model(img_u_w_mix, need_fp=False, use_corr=False)
-                pred_u_w_mix = res_u_w_mix['out'].detach()
-                conf_u_w_mix = pred_u_w_mix.softmax(dim=1).max(dim=1)[0]
-                mask_u_w_mix = pred_u_w_mix.argmax(dim=1)
+                res_u_w_mix = model(img_u_w_mix, need_fp=False, use_corr=False) # unlabeled weak aug 모델학습
+                pred_u_w_mix = res_u_w_mix['out'].detach() # weak aug 데이터의 output, 예측
+                conf_u_w_mix = pred_u_w_mix.softmax(dim=1).max(dim=1)[0] # classes채널에서의 softmax 후 최대확률
+                mask_u_w_mix = pred_u_w_mix.argmax(dim=1) # pseudo label
                 img_u_s1[cutmix_box1.unsqueeze(1).expand(img_u_s1.shape) == 1] = \
                     img_u_s1_mix[cutmix_box1.unsqueeze(1).expand(img_u_s1.shape) == 1]
 
+            
+            ############### label, unlabeled weak aug corr map 얻기
             model.train()
 
             num_lb, num_ulb = img_x.shape[0], img_u_w.shape[0]
-
+            
+            # region: model 호출1
             res_w = model(torch.cat((img_x, img_u_w)), need_fp=True, use_corr=True)
 
             preds = res_w['out']
             preds_fp = res_w['out_fp']
             preds_corr = res_w['corr_out']
             preds_corr_map = res_w['corr_map'].detach()
+            # 6번 수식의 z값이 pred_u_w_corr
             pred_x_corr, pred_u_w_corr = preds_corr.split([num_lb, num_ulb])
             pred_u_w_corr_map = preds_corr_map[num_lb:]
             pred_x, pred_u_w = preds.split([num_lb, num_ulb])
             pred_u_w_fp = preds_fp[num_lb:]
 
+            # region: model 호출2
             res_s = model(img_u_s1, need_fp=False, use_corr=True)
             pred_u_s1 = res_s['out']
             pred_u_s1_corr = res_s['corr_out']
 
             pred_u_w = pred_u_w.detach()
+            # 2번 수식의 max F_hat
             conf_u_w = pred_u_w.detach().softmax(dim=1).max(dim=1)[0]
             mask_u_w = pred_u_w.detach().argmax(dim=1)
 
-            mask_u_w_cutmixed1, conf_u_w_cutmixed1, ignore_mask_cutmixed1 = \
-                mask_u_w.clone(), conf_u_w.clone(), ignore_mask.clone()
+            mask_u_w_cutmixed1, conf_u_w_cutmixed1, ignore_mask_cutmixed1 = mask_u_w.clone(), conf_u_w.clone(), ignore_mask.clone()
             corr_map_u_w_cutmixed1 = pred_u_w_corr_map.clone()
             b_sample, c_sample, _, _ = corr_map_u_w_cutmixed1.shape
 
@@ -200,6 +227,7 @@ def main():
             thresh_controller.thresh_update(pred_u_w.detach(), ignore_mask_cutmixed1, update_g=True)
             thresh_global = thresh_controller.get_thresh_global()
 
+            # 2번 수식
             conf_fliter_u_w = ((conf_u_w_cutmixed1 >= thresh_global) & (ignore_mask_cutmixed1 != 255))
             conf_fliter_u_w_without_cutmix = conf_fliter_u_w.clone()
             conf_fliter_u_w_sample = rearrange(conf_fliter_u_w_without_cutmix, 'n h w -> n 1 h w')
@@ -226,7 +254,9 @@ def main():
             loss_x = criterion_l(pred_x, mask_x)
             loss_x_corr = criterion_l(pred_x_corr, mask_x)
 
+            # 1번 수식: Consistency Regularization
             loss_u_s1 = criterion_u(pred_u_s1, mask_u_w_cutmixed1)
+            # 1번 수식에서의 M_i
             loss_u_s1 = loss_u_s1 * conf_fliter_u_w_without_cutmix
             loss_u_s1 = torch.sum(loss_u_s1) / torch.sum(ignore_mask_cutmixed1 != 255).item()
 
@@ -235,15 +265,19 @@ def main():
             loss_u_corr_s1 = torch.sum(loss_u_corr_s1) / torch.sum(ignore_mask_cutmixed1 != 255).item()
             loss_u_corr_s = loss_u_corr_s1
 
+            # 6번 수식
             loss_u_corr_w = criterion_u(pred_u_w_corr, mask_u_w)
             loss_u_corr_w = loss_u_corr_w * ((conf_u_w >= thresh_global) & (ignore_mask != 255))
             loss_u_corr_w = torch.sum(loss_u_corr_w) / torch.sum(ignore_mask != 255).item()
             loss_u_corr = 0.5 * (loss_u_corr_s + loss_u_corr_w)
+            
 
             softmax_pred_u_w = F.softmax(pred_u_w.detach(), dim=1)
             logsoftmax_pred_u_s1 = F.log_softmax(pred_u_s1, dim=1)
 
+            # 3번 수식
             loss_u_kl_sa2wa = criterion_kl(logsoftmax_pred_u_s1, softmax_pred_u_w)
+            # 3번 수식에서의 M_i 값
             loss_u_kl_sa2wa = torch.sum(loss_u_kl_sa2wa, dim=1) * conf_fliter_u_w
             loss_u_kl_sa2wa = torch.sum(loss_u_kl_sa2wa) / torch.sum(ignore_mask_cutmixed1 != 255).item()
             loss_u_kl = loss_u_kl_sa2wa
@@ -252,6 +286,10 @@ def main():
             loss_u_w_fp = loss_u_w_fp * ((conf_u_w >= thresh_global) & (ignore_mask != 255))
             loss_u_w_fp = torch.sum(loss_u_w_fp) / torch.sum(ignore_mask != 255).item()
 
+            # total loss = 0.5 * L_s + 0.5 * L_u
+            # L_s = 0.5*loss_x + 0.5*loss_x_corr
+            # L_u = 0.5*loss_u_s1 + 0.25 * loss_u_kl + 0.25 * loss_u_corr + 0.25 * loss_u_w_fp
+            # loss_u_w_fp: UniMatch에서 가져온 loss인 것 같음.
             loss = ( 0.5 * loss_x + 0.5 * loss_x_corr + loss_u_s1 * 0.25 + loss_u_kl * 0.25 + loss_u_w_fp * 0.25 + 0.25 * loss_u_corr) / 2.0
 
             optimizer.zero_grad()

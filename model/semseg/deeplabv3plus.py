@@ -29,7 +29,7 @@ class DeepLabV3Plus(nn.Module):
         self.reduce = nn.Sequential(nn.Conv2d(low_channels, 48, 1, bias=False),
                                     nn.BatchNorm2d(48),
                                     nn.ReLU(True))
-
+        # region - 11-23수업시작
         self.fuse = nn.Sequential(nn.Conv2d(high_channels // 8 + 48, 256, 3, padding=1, bias=False),
                                   nn.BatchNorm2d(256),
                                   nn.ReLU(True),
@@ -60,6 +60,7 @@ class DeepLabV3Plus(nn.Module):
             feats_decode = self._decode(torch.cat((c1, nn.Dropout2d(0.5)(c1))), torch.cat((c4, nn.Dropout2d(0.5)(c4))))
             outs = self.classifier(feats_decode)
             outs = F.interpolate(outs, size=(h, w), mode="bilinear", align_corners=True)
+            
             out, out_fp = outs.chunk(2)
             if use_corr:
                 proj_feats = self.proj(c4)
@@ -164,10 +165,12 @@ class Corr(nn.Module):
         f1 = rearrange(self.conv1(feature), 'n c h w -> n c (h w)')
         f2 = rearrange(self.conv2(feature), 'n c h w -> n c (h w)')
         out_temp = rearrange(out, 'n c h w -> n c (h w)')
+        # 수식 4번
         corr_map = torch.matmul(f1.transpose(1, 2), f2) / torch.sqrt(torch.tensor(f1.shape[1]).float())
         corr_map = F.softmax(corr_map, dim=-1)
         corr_map_sample = self.sample(corr_map.detach(), h_in, w_in)
         dict_return['corr_map'] = self.normalize_corr_map(corr_map_sample, h_in, w_in, h_out, w_out)
+        # 5번 수식
         dict_return['out'] = rearrange(torch.matmul(out_temp, corr_map), 'n c (h w) -> n c h w', h=h_in, w=w_in)
         return dict_return
 
@@ -182,10 +185,9 @@ class Corr(nn.Module):
         corr_map = F.interpolate(corr_map, (h_out, w_out), mode='bilinear', align_corners=True)
 
         corr_map = rearrange(corr_map, '(n m) 1 h w -> (n m) (h w)', n=n, m=m)
+        # Min - Max scaling (normalization)
         range_ = torch.max(corr_map, dim=1, keepdim=True)[0] - torch.min(corr_map, dim=1, keepdim=True)[0]
         temp_map = ((- torch.min(corr_map, dim=1, keepdim=True)[0]) + corr_map) / range_
         corr_map = (temp_map > 0.5)
         norm_corr_map = rearrange(corr_map, '(n m) (h w) -> n m h w', n=n, m=m, h=h_out, w=w_out)
         return norm_corr_map
-
-

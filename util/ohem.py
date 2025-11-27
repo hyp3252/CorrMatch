@@ -39,9 +39,9 @@ class ProbOhemCrossEntropy2d(nn.Module):
             pass
         elif num_valid > 0:
             prob = prob.masked_fill_(~valid_mask, 1)
-            mask_prob = prob[
-                target, torch.arange(len(target), dtype=torch.long)]
+            mask_prob = prob[target, torch.arange(len(target), dtype=torch.long)]
             threshold = self.thresh
+            
             if self.min_kept > 0:
                 index = mask_prob.argsort()
                 threshold_index = index[min(len(index), self.min_kept) - 1]
