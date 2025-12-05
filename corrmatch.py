@@ -41,6 +41,7 @@ parser.add_argument('--unlabeled_id_path', type=str, default='/home/dev/CorrMatc
 parser.add_argument('--save_path', type=str, default='/home/dev/weights')
 parser.add_argument('--local_rank', default=0, type=int)
 parser.add_argument('--port', default=0, type=int)
+parser.add_argument('--num_workers', type=int, default=0)
 
 
 
@@ -73,9 +74,8 @@ def main():
 
     if rank == 0:
         logger.info('{}\n'.format(pprint.pformat(cfg)))
-
-    if rank == 0:
         os.makedirs(args.save_path, exist_ok=True)
+
     init_seeds(0, False)
 
     model = DeepLabV3Plus(cfg) # 모델 정의 여기서는 deeplabv3+ 모델을 default로
@@ -94,8 +94,7 @@ def main():
     model.cuda()
     
     if world_size > 1:
-        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local_rank],
-                                                      output_device=local_rank, find_unused_parameters=False)
+        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=False)
 
     if cfg['criterion']['name'] == 'CELoss': # Cross Entropy Loss 사용
         criterion_l = nn.CrossEntropyLoss(**cfg['criterion']['kwargs']).cuda(local_rank)
@@ -106,61 +105,80 @@ def main():
 
     criterion_u = nn.CrossEntropyLoss(reduction='none').cuda(local_rank)
     criterion_kl = nn.KLDivLoss(reduction='none').cuda(local_rank)
-    # region - Dataset
-    trainset_u = SemiDataset(cfg['dataset'], cfg['data_root'], 'train_u',
-                             cfg['crop_size'], args.unlabeled_id_path) # unlabeled 데이터
-    trainset_l = SemiDataset(cfg['dataset'], cfg['data_root'], 'train_l', # labeling 데이터
-                             cfg['crop_size'], args.labeled_id_path, nsample=len(trainset_u.ids))
-    valset = SemiDataset(cfg['dataset'], cfg['data_root'], 'val')
+
+    unlabel_train_set = SemiDataset(name=cfg['dataset'], 
+                                      root=cfg['data_root'], 
+                                      mode='train_u',
+                                      size=cfg['crop_size'], 
+                                      id_path=args.unlabeled_id_path)
+    label_tarin_set = SemiDataset(name=cfg['dataset'],
+                                    oot=cfg['data_root'], 
+                                    mode='train_l',
+                                    size=cfg['crop_size'], 
+                                    id_path=args.labeled_id_path, 
+                                    nsample=len(unlabel_train_set.ids))
+    validation_set = SemiDataset(name=cfg['dataset'], 
+                                 root=cfg['data_root'], 
+                                 mode='val')
 
 
-    # labeled 데이터셋 로더와 unlabeled 데이터셋 로더, valid 데이터셋 로더 정의
-    # region - 고쳐야할곳
-    
     use_ddp = torch.distributed.is_available() and torch.distributed.is_initialized()
-    trainsampler_l = torch.utils.data.distributed.DistributedSampler(trainset_l) if use_ddp else None
-    # trainsampler_l = torch.utils.data.distributed.DistributedSampler(trainset_l) # gpu분산학습을 위함
     
-    # region - 데이터로더
-    trainloader_l = DataLoader(trainset_l, batch_size=cfg['batch_size'],
-                               pin_memory=True, num_workers=10, drop_last=True, sampler=trainsampler_l)
-    trainsampler_u = torch.utils.data.distributed.DistributedSampler(trainset_u) if use_ddp else None
-    trainloader_u = DataLoader(trainset_u, batch_size=cfg['batch_size'],
-                               pin_memory=True, num_workers=10, drop_last=True, sampler=trainsampler_u)
-    valsampler = torch.utils.data.distributed.DistributedSampler(valset) if use_ddp else None
-    valloader = DataLoader(valset, batch_size=1, pin_memory=True, num_workers=10,
-                           drop_last=False, sampler=valsampler)
+    trainsampler_l = torch.utils.data.distributed.DistributedSampler(label_tarin_set) if use_ddp else None
+    label_train_loader = DataLoader(label_tarin_set, 
+                               batch_size=cfg['batch_size'],
+                               pin_memory=True, 
+                               num_workers=args.num_workers, 
+                               drop_last=True, 
+                               sampler=trainsampler_l)
     
-    # iterations 설정 ==> unlabeled 배치사이즈 * 에폭수
-    total_iters = len(trainloader_u) * cfg['epochs']
+    trainsampler_u = torch.utils.data.distributed.DistributedSampler(unlabel_train_set) if use_ddp else None
+    unlabel_train_loader = DataLoader(unlabel_train_set, 
+                                      batch_size=cfg['batch_size'],
+                                      pin_memory=True, 
+                                      num_workers=args.num_workers, 
+                                      drop_last=True, 
+                                      sampler=trainsampler_u)
+    
+    valsampler = torch.utils.data.distributed.DistributedSampler(validation_set) if use_ddp else None
+    validation_loader = DataLoader(validation_set, 
+                                   batch_size=1, 
+                                   pin_memory=True, 
+                                   num_workers=args.num_workers,
+                                   drop_last=False, 
+                                   sampler=valsampler)
+    
+    total_iters = len(unlabel_train_loader) * cfg['epochs']
     previous_best = 0.0
     thresh_controller = ThreshController(nclass=21, momentum=0.999, thresh_init=cfg['thresh_init'])
 
-
-    ################### train loop ########################################
     # region - Train
     for epoch in range(cfg['epochs']):
         if rank == 0:
-            logger.info('===========> Epoch: {:}, LR: {:.4f}, Previous best: {:.2f}'.format(
-                epoch, optimizer.param_groups[0]['lr'], previous_best))
+            logger.info(
+                f'===========> Epoch: {epoch},'
+                f'LR: {optimizer.param_groups[0]['lr']:.4f}, '
+                f'Previous best: {previous_best:.2f}'
+                )
 
         total_loss, total_loss_x, total_loss_s, total_loss_w_fp = 0.0, 0.0, 0.0, 0.0
         total_loss_kl = 0.0
         total_loss_corr_ce, total_loss_corr_u = 0.0, 0.0
         total_mask_ratio = 0.0
         if use_ddp:
-            trainloader_l.sampler.set_epoch(epoch) # epoch마다 shuffle seed 바꾸기 위한 작업
-            trainloader_u.sampler.set_epoch(epoch)
+            label_train_loader.sampler.set_epoch(epoch) # epoch마다 shuffle seed 바꾸기 위한 작업
+            unlabel_train_loader.sampler.set_epoch(epoch)
         
         # loader에 labeled 데이터로더, unlabeled cutmixed 데이터로더, unlabeled 데이터 로더
-        loader = zip(trainloader_l, trainloader_u, trainloader_u)
+        loader = zip(label_train_loader, unlabel_train_loader, unlabel_train_loader)
 
         if rank == 0: # gpu rank 0일때
-            tbar = tqdm(total=len(trainloader_l)) # tqdm bar로 표시
+            tbar = tqdm(total=len(label_train_loader)) # tqdm bar로 표시
 
-        for i, ((img_x, mask_x), # trainloader_l
-                (img_u_w, img_u_s1, _, ignore_mask, cutmix_box1, _), # trainloader_u_cutmixed
-                (img_u_w_mix, img_u_s1_mix, _, ignore_mask_mix, _, _)) in enumerate(loader): # trainloader_u
+        # load data
+        for i, ((img_x, mask_x), # label_train_loader
+                (img_u_w, img_u_s1, _, ignore_mask, cutmix_box1, _), # unlabel_train_loader_cutmixed
+                (img_u_w_mix, img_u_s1_mix, _, ignore_mask_mix, _, _)) in enumerate(loader): # unlabel_train_loader
 
             img_x, mask_x = img_x.cuda(), mask_x.cuda()
             img_u_w = img_u_w.cuda()
@@ -222,6 +240,9 @@ def main():
             ignore_mask_cutmixed1[cutmix_box1_map] = ignore_mask_mix[cutmix_box1_map]
             cutmix_box1_sample = rearrange(cutmix_box1_map, 'n h w -> n 1 h w')
             ignore_mask_cutmixed1_sample = rearrange((ignore_mask_cutmixed1 != 255), 'n h w -> n 1 h w')
+            # corr_map_u_w_cutmixed1: unlabel 이미지에 대한 c_hat
+            # ~cutmix_box1_sample: cutmix를 할 영역의 반대 영역
+            # 따라서, 9번 수식에서 쓰이는 c_hat
             corr_map_u_w_cutmixed1 = (corr_map_u_w_cutmixed1 * ~cutmix_box1_sample * ignore_mask_cutmixed1_sample).bool()
 
             thresh_controller.thresh_update(pred_u_w.detach(), ignore_mask_cutmixed1, update_g=True)
@@ -232,6 +253,8 @@ def main():
             conf_fliter_u_w_without_cutmix = conf_fliter_u_w.clone()
             conf_fliter_u_w_sample = rearrange(conf_fliter_u_w_without_cutmix, 'n h w -> n 1 h w')
 
+            # 9번 수식
+            # conf_fliter_u_w_sample: M_i
             segments = (corr_map_u_w_cutmixed1 * conf_fliter_u_w_sample).bool()
 
             for img_idx in range(b_sample):
@@ -306,7 +329,7 @@ def main():
             total_mask_ratio += ((conf_u_w >= thresh_global) & (ignore_mask != 255)).sum().item() / \
                                 (ignore_mask != 255).sum().item()
 
-            iters = epoch * len(trainloader_u) + i
+            iters = epoch * len(unlabel_train_loader) + i
             lr = cfg['lr'] * (1 - iters / total_iters) ** 0.9
             optimizer.param_groups[0]["lr"] = lr
             optimizer.param_groups[1]["lr"] = lr * cfg['lr_multi']
@@ -326,7 +349,7 @@ def main():
         else:
             eval_mode = 'original'
         torch.cuda.empty_cache()
-        res_val = evaluate(model, valloader, eval_mode, cfg)
+        res_val = evaluate(model, validation_loader, eval_mode, cfg)
         mIOU = res_val['mIOU']
         class_IOU = res_val['iou_class']
         torch.distributed.barrier()

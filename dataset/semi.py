@@ -74,7 +74,7 @@ class SemiDataset(Dataset):
             img_s1 = transforms.ColorJitter(0.5, 0.5, 0.5, 0.25)(img_s1) # 색변환 80%확률 strong aug에 적용
         img_s1 = transforms.RandomGrayscale(p=0.2)(img_s1) # 회색조 20% 확률로 추가
         img_s1 = blur(img_s1, p=0.5) # 블러처리 50%확률
-        cutmix_box1 = obtain_cutmix_box(img_s1.size[0], p=0.5) # 
+        cutmix_box1 = obtain_cutmix_box(img_s1.size[0], p=0.5)
 
 
         ignore_mask = Image.fromarray(np.zeros((mask.size[1], mask.size[0]))) # mask사이즈의 0으로 된 array를 Pil image로 재구성

@@ -63,8 +63,8 @@ class DeepLabV3Plus(nn.Module):
             
             out, out_fp = outs.chunk(2)
             if use_corr:
-                proj_feats = self.proj(c4)
-                corr_out_dict = self.corr(proj_feats, out)
+                proj_feats = self.proj(c4) # 채널수 줄이는 연산
+                corr_out_dict = self.corr(proj_feats, out) # 
                 dict_return['corr_map'] = corr_out_dict['corr_map']
                 corr_out = corr_out_dict['out']
                 corr_out = F.interpolate(corr_out, size=(h, w), mode="bilinear", align_corners=True)
@@ -178,16 +178,17 @@ class Corr(nn.Module):
         index = torch.randint(0, h_in * w_in - 1, [128])
         corr_map_sample = corr_map[:, index.long(), :]
         return corr_map_sample
-
+    # region - region propagation
     def normalize_corr_map(self, corr_map, h_in, w_in, h_out, w_out):
         n, m, hw = corr_map.shape
         corr_map = rearrange(corr_map, 'n m (h w) -> (n m) 1 h w', h=h_in, w=w_in)
         corr_map = F.interpolate(corr_map, (h_out, w_out), mode='bilinear', align_corners=True)
 
         corr_map = rearrange(corr_map, '(n m) 1 h w -> (n m) (h w)', n=n, m=m)
-        # Min - Max scaling (normalization)
+        # Min - Max scaling (normalization), 수식 7번
         range_ = torch.max(corr_map, dim=1, keepdim=True)[0] - torch.min(corr_map, dim=1, keepdim=True)[0]
         temp_map = ((- torch.min(corr_map, dim=1, keepdim=True)[0]) + corr_map) / range_
         corr_map = (temp_map > 0.5)
+        # 7번 수식에서 C_hat
         norm_corr_map = rearrange(corr_map, '(n m) (h w) -> n m h w', n=n, m=m, h=h_out, w=w_out)
         return norm_corr_map

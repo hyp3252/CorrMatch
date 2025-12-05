@@ -20,21 +20,33 @@ class ThreshController:
         self.gpu_num = _world_size()
         self.rank = _rank()
 
+    def thresh_update(self, pred, ignore_mask=None, update_g=False):
+        thresh = self.new_global_mask_pooling(pred, ignore_mask)
+        if update_g and thresh['new_global'] is not None:
+            self.thresh_global = self.momentum * self.thresh_global + (1 - self.momentum) * thresh['new_global']
+            
+            
     def new_global_mask_pooling(self, pred, ignore_mask=None):
         return_dict = {}
         n, c, h, w = pred.shape
         pred_gather = torch.zeros([n * self.gpu_num, c, h, w]).cuda()
+        
         if self.rank != 0:
             dist.all_gather_into_tensor(pred_gather, pred)
+            
         pred = pred_gather
         if ignore_mask is not None:
             ignore_mask_gather = torch.zeros([n * self.gpu_num, h, w]).cuda().long()
+            
             if self.rank != 0:
                 dist.all_gather_into_tensor(ignore_mask_gather, ignore_mask)
+                
             ignore_mask = ignore_mask_gather
         mask_pred = torch.argmax(pred, dim=1)
+        
         pred_softmax = pred.softmax(dim=1)
         pred_conf = pred_softmax.max(dim=1)[0]
+        
         unique_cls = torch.unique(mask_pred)
         cls_num = len(unique_cls)
         new_global = 0.0
@@ -55,10 +67,6 @@ class ThreshController:
 
         return return_dict
 
-    def thresh_update(self, pred, ignore_mask=None, update_g=False):
-        thresh = self.new_global_mask_pooling(pred, ignore_mask)
-        if update_g and thresh['new_global'] is not None:
-            self.thresh_global = self.momentum * self.thresh_global + (1 - self.momentum) * thresh['new_global']
 
     def get_thresh_global(self):
         return self.thresh_global
