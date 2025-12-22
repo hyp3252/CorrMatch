@@ -105,18 +105,21 @@ def main():
 
     criterion_u = nn.CrossEntropyLoss(reduction='none').cuda(local_rank)
     criterion_kl = nn.KLDivLoss(reduction='none').cuda(local_rank)
+    
 
     unlabel_train_set = SemiDataset(name=cfg['dataset'], 
                                       root=cfg['data_root'], 
                                       mode='train_u',
                                       size=cfg['crop_size'], 
                                       id_path=args.unlabeled_id_path)
-    label_tarin_set = SemiDataset(name=cfg['dataset'],
-                                    oot=cfg['data_root'], 
+    
+    label_train_set = SemiDataset(name=cfg['dataset'],
+                                    root=cfg['data_root'], 
                                     mode='train_l',
                                     size=cfg['crop_size'], 
                                     id_path=args.labeled_id_path, 
                                     nsample=len(unlabel_train_set.ids))
+    
     validation_set = SemiDataset(name=cfg['dataset'], 
                                  root=cfg['data_root'], 
                                  mode='val')
@@ -124,8 +127,8 @@ def main():
 
     use_ddp = torch.distributed.is_available() and torch.distributed.is_initialized()
     
-    trainsampler_l = torch.utils.data.distributed.DistributedSampler(label_tarin_set) if use_ddp else None
-    label_train_loader = DataLoader(label_tarin_set, 
+    trainsampler_l = torch.utils.data.distributed.DistributedSampler(label_train_set) if use_ddp else None
+    label_train_loader = DataLoader(label_train_set, 
                                batch_size=cfg['batch_size'],
                                pin_memory=True, 
                                num_workers=args.num_workers, 
@@ -156,9 +159,9 @@ def main():
     for epoch in range(cfg['epochs']):
         if rank == 0:
             logger.info(
-                f'===========> Epoch: {epoch},'
-                f'LR: {optimizer.param_groups[0]['lr']:.4f}, '
-                f'Previous best: {previous_best:.2f}'
+                f"===========> Epoch: {epoch},"
+                f"LR: {optimizer.param_groups[0]['lr']:.4f}, "
+                f"Previous best: {previous_best:.2f}"
                 )
 
         total_loss, total_loss_x, total_loss_s, total_loss_w_fp = 0.0, 0.0, 0.0, 0.0
@@ -176,50 +179,50 @@ def main():
             tbar = tqdm(total=len(label_train_loader)) # tqdm bar로 표시
 
         # load data
-        for i, ((img_x, mask_x), # label_train_loader
-                (img_u_w, img_u_s1, _, ignore_mask, cutmix_box1, _), # unlabel_train_loader_cutmixed
-                (img_u_w_mix, img_u_s1_mix, _, ignore_mask_mix, _, _)) in enumerate(loader): # unlabel_train_loader
+        for step, ((label_image, label_mask),
+                   (img_u_w, img_u_s, ignore_mask, cutmix_box),
+                   (img_u_w_mix, img_u_s_mix, ignore_mask_mix, _)) in enumerate(loader):
 
-            img_x, mask_x = img_x.cuda(), mask_x.cuda()
+            label_image, label_mask = label_image.cuda(), label_mask.cuda()
             img_u_w = img_u_w.cuda()
-            img_u_s1, ignore_mask = img_u_s1.cuda(), ignore_mask.cuda()
-            cutmix_box1 = cutmix_box1.cuda()
+            img_u_s, ignore_mask = img_u_s.cuda(), ignore_mask.cuda()
+            cutmix_box = cutmix_box.cuda()
             img_u_w_mix = img_u_w_mix.cuda()
-            img_u_s1_mix = img_u_s1_mix.cuda()
+            img_u_s_mix = img_u_s_mix.cuda()
             ignore_mask_mix = ignore_mask_mix.cuda()
-            b, c, h, w = img_x.shape
             
-            ######### ????? loop #############
             with torch.no_grad():
                 model.eval()
                 res_u_w_mix = model(img_u_w_mix, need_fp=False, use_corr=False) # unlabeled weak aug 모델학습
                 pred_u_w_mix = res_u_w_mix['out'].detach() # weak aug 데이터의 output, 예측
                 conf_u_w_mix = pred_u_w_mix.softmax(dim=1).max(dim=1)[0] # classes채널에서의 softmax 후 최대확률
                 mask_u_w_mix = pred_u_w_mix.argmax(dim=1) # pseudo label
-                img_u_s1[cutmix_box1.unsqueeze(1).expand(img_u_s1.shape) == 1] = \
-                    img_u_s1_mix[cutmix_box1.unsqueeze(1).expand(img_u_s1.shape) == 1]
+                img_u_s[cutmix_box.unsqueeze(1).expand(img_u_s.shape) == 1] = \
+                    img_u_s_mix[cutmix_box.unsqueeze(1).expand(img_u_s.shape) == 1]
+                    
+                    ###### 12-18 ####
 
             
             ############### label, unlabeled weak aug corr map 얻기
             model.train()
-
-            num_lb, num_ulb = img_x.shape[0], img_u_w.shape[0]
+            label_batch_size, unlabel_batch_size = label_image.shape[0], img_u_w.shape[0]
             
             # region: model 호출1
-            res_w = model(torch.cat((img_x, img_u_w)), need_fp=True, use_corr=True)
+            res_w = model(torch.cat((label_image, img_u_w)), need_fp=True, use_corr=True)
 
-            preds = res_w['out']
-            preds_fp = res_w['out_fp']
+            preds = res_w['out'] # 모델의 디코더 출력
+            preds_fp = res_w['out_fp'] # feature perturbation output
             preds_corr = res_w['corr_out']
-            preds_corr_map = res_w['corr_map'].detach()
+            preds_corr_map = res_w['binary_norm_corr_map'].detach()
             # 6번 수식의 z값이 pred_u_w_corr
-            pred_x_corr, pred_u_w_corr = preds_corr.split([num_lb, num_ulb])
-            pred_u_w_corr_map = preds_corr_map[num_lb:]
-            pred_x, pred_u_w = preds.split([num_lb, num_ulb])
-            pred_u_w_fp = preds_fp[num_lb:]
+            pred_x_corr, pred_u_w_corr = preds_corr.split([label_batch_size, unlabel_batch_size])
+            pred_u_w_corr_map = preds_corr_map[label_batch_size:]
+            # pred_u_w_corr_map : labeled + unlabeled weak간의 유사도가 높은부분에서의 unlabeled part
+            pred_x, pred_u_w = preds.split([label_batch_size, unlabel_batch_size]) # 라벨이미지와 언라벨이미지의 logits
+            pred_u_w_fp = preds_fp[label_batch_size:] # unlabeled weak 배치만
 
             # region: model 호출2
-            res_s = model(img_u_s1, need_fp=False, use_corr=True)
+            res_s = model(img_u_s, need_fp=False, use_corr=True)
             pred_u_s1 = res_s['out']
             pred_u_s1_corr = res_s['corr_out']
 
@@ -232,31 +235,37 @@ def main():
             corr_map_u_w_cutmixed1 = pred_u_w_corr_map.clone()
             b_sample, c_sample, _, _ = corr_map_u_w_cutmixed1.shape
 
-            cutmix_box1_map = (cutmix_box1 == 1)
+            cutmix_box_map = (cutmix_box == 1)
 
-            mask_u_w_cutmixed1[cutmix_box1_map] = mask_u_w_mix[cutmix_box1_map]
+            mask_u_w_cutmixed1[cutmix_box_map] = mask_u_w_mix[cutmix_box_map]
             mask_u_w_cutmixed1_copy = mask_u_w_cutmixed1.clone()
-            conf_u_w_cutmixed1[cutmix_box1_map] = conf_u_w_mix[cutmix_box1_map]
-            ignore_mask_cutmixed1[cutmix_box1_map] = ignore_mask_mix[cutmix_box1_map]
-            cutmix_box1_sample = rearrange(cutmix_box1_map, 'n h w -> n 1 h w')
+            conf_u_w_cutmixed1[cutmix_box_map] = conf_u_w_mix[cutmix_box_map]
+            ignore_mask_cutmixed1[cutmix_box_map] = ignore_mask_mix[cutmix_box_map]
+            cutmix_box_sample = rearrange(cutmix_box_map, 'n h w -> n 1 h w')
             ignore_mask_cutmixed1_sample = rearrange((ignore_mask_cutmixed1 != 255), 'n h w -> n 1 h w')
             # corr_map_u_w_cutmixed1: unlabel 이미지에 대한 c_hat
-            # ~cutmix_box1_sample: cutmix를 할 영역의 반대 영역
+            # ~cutmix_box_sample: cutmix를 할 영역의 반대 영역
             # 따라서, 9번 수식에서 쓰이는 c_hat
-            corr_map_u_w_cutmixed1 = (corr_map_u_w_cutmixed1 * ~cutmix_box1_sample * ignore_mask_cutmixed1_sample).bool()
-
+            corr_map_u_w_cutmixed1 = (corr_map_u_w_cutmixed1 * ~cutmix_box_sample * ignore_mask_cutmixed1_sample).bool()
+            # corr_map_u_w_cutmixed1 : 유사도가 높은 영역에서 cutmix box가 아닌 부분만 추출
             thresh_controller.thresh_update(pred_u_w.detach(), ignore_mask_cutmixed1, update_g=True)
             thresh_global = thresh_controller.get_thresh_global()
 
             # 2번 수식
-            conf_fliter_u_w = ((conf_u_w_cutmixed1 >= thresh_global) & (ignore_mask_cutmixed1 != 255))
-            conf_fliter_u_w_without_cutmix = conf_fliter_u_w.clone()
-            conf_fliter_u_w_sample = rearrange(conf_fliter_u_w_without_cutmix, 'n h w -> n 1 h w')
+            conf_filter_u_w = ((conf_u_w_cutmixed1 >= thresh_global) & (ignore_mask_cutmixed1 != 255))
+            # conf_filter_u_w : labeled + unlabeled 데이터에서 모델이 예측한 신뢰도에서 더 정확한 신뢰도만을 가져온것. dynamic threshold를 통한
+            conf_filter_u_w_without_cutmix = conf_filter_u_w.clone()
+            conf_filter_u_w_sample = rearrange(conf_filter_u_w_without_cutmix, 'n h w -> n 1 h w')
 
-            # 9번 수식
-            # conf_fliter_u_w_sample: M_i
-            segments = (corr_map_u_w_cutmixed1 * conf_fliter_u_w_sample).bool()
-
+            # 9번 수식에서 M_i * c_hat
+            # region_propagation - 더 정확한 경계를 얻기위함.
+            # conf_filter_u_w_sample: M_i
+            segments = (corr_map_u_w_cutmixed1 * conf_filter_u_w_sample).bool() # region-propa 재료
+            # segments : encoder에서의 유사도와 모델 예측 confidence를 곱해서 더더욱 중요한 부분만 살리기 위함
+            # 12-20
+            
+            
+            ########### 9번 수식 전체 ############### region propag
             for img_idx in range(b_sample):
                 for segment_idx in range(c_sample):
 
@@ -268,23 +277,23 @@ def main():
                     unique_cls, count = torch.unique(mask_u_w_cutmixed1[img_idx][segment==1], return_counts=True)
 
                     if torch.max(count) / torch.sum(count) > thresh_global:
-                        top_class = unique_cls[torch.argmax(count)]
-                        mask_u_w_cutmixed1[img_idx][segment_ori==1] = top_class
-                        conf_fliter_u_w_without_cutmix[img_idx] = conf_fliter_u_w_without_cutmix[img_idx] | segment_ori
-            conf_fliter_u_w_without_cutmix = conf_fliter_u_w_without_cutmix | conf_fliter_u_w
+                        top_class = unique_cls[torch.argmax(count)] # 8번수식 k*
+                        mask_u_w_cutmixed1[img_idx][segment_ori==1] = top_class # 10번 수식
+                        conf_filter_u_w_without_cutmix[img_idx] = conf_filter_u_w_without_cutmix[img_idx] | segment_ori
+            conf_filter_u_w_without_cutmix = conf_filter_u_w_without_cutmix | conf_filter_u_w
+            ##################################### 12-22
 
-
-            loss_x = criterion_l(pred_x, mask_x)
-            loss_x_corr = criterion_l(pred_x_corr, mask_x)
+            loss_x = criterion_l(pred_x, label_mask)
+            loss_x_corr = criterion_l(pred_x_corr, label_mask)
 
             # 1번 수식: Consistency Regularization
             loss_u_s1 = criterion_u(pred_u_s1, mask_u_w_cutmixed1)
             # 1번 수식에서의 M_i
-            loss_u_s1 = loss_u_s1 * conf_fliter_u_w_without_cutmix
+            loss_u_s1 = loss_u_s1 * conf_filter_u_w_without_cutmix
             loss_u_s1 = torch.sum(loss_u_s1) / torch.sum(ignore_mask_cutmixed1 != 255).item()
 
             loss_u_corr_s1 = criterion_u(pred_u_s1_corr, mask_u_w_cutmixed1)
-            loss_u_corr_s1 = loss_u_corr_s1 * conf_fliter_u_w_without_cutmix
+            loss_u_corr_s1 = loss_u_corr_s1 * conf_filter_u_w_without_cutmix
             loss_u_corr_s1 = torch.sum(loss_u_corr_s1) / torch.sum(ignore_mask_cutmixed1 != 255).item()
             loss_u_corr_s = loss_u_corr_s1
 
@@ -301,7 +310,7 @@ def main():
             # 3번 수식
             loss_u_kl_sa2wa = criterion_kl(logsoftmax_pred_u_s1, softmax_pred_u_w)
             # 3번 수식에서의 M_i 값
-            loss_u_kl_sa2wa = torch.sum(loss_u_kl_sa2wa, dim=1) * conf_fliter_u_w
+            loss_u_kl_sa2wa = torch.sum(loss_u_kl_sa2wa, dim=1) * conf_filter_u_w
             loss_u_kl_sa2wa = torch.sum(loss_u_kl_sa2wa) / torch.sum(ignore_mask_cutmixed1 != 255).item()
             loss_u_kl = loss_u_kl_sa2wa
 
@@ -329,7 +338,7 @@ def main():
             total_mask_ratio += ((conf_u_w >= thresh_global) & (ignore_mask != 255)).sum().item() / \
                                 (ignore_mask != 255).sum().item()
 
-            iters = epoch * len(unlabel_train_loader) + i
+            iters = epoch * len(unlabel_train_loader) + step
             lr = cfg['lr'] * (1 - iters / total_iters) ** 0.9
             optimizer.param_groups[0]["lr"] = lr
             optimizer.param_groups[1]["lr"] = lr * cfg['lr_multi']
@@ -337,8 +346,8 @@ def main():
             if rank == 0:
                 tbar.set_description(' Total loss: {:.3f}, Loss x: {:.3f}, loss_corr_ce: {:.3f} '
                                      'Loss s: {:.3f}, Loss w_fp: {:.3f},  Mask: {:.3f}, loss_corr_u: {:.3f}'.format(
-                    total_loss / (i + 1), total_loss_x / (i + 1), total_loss_corr_ce / (i + 1), total_loss_s / (i + 1),
-                    total_loss_w_fp / (i + 1), total_mask_ratio / (i + 1), total_loss_corr_u / (i + 1)))
+                    total_loss / (step + 1), total_loss_x / (step + 1), total_loss_corr_ce / (step + 1), total_loss_s / (step + 1),
+                    total_loss_w_fp / (step + 1), total_mask_ratio / (step + 1), total_loss_corr_u / (step + 1)))
                 tbar.update(1)
 
         if rank == 0:

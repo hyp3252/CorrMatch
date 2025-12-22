@@ -6,6 +6,18 @@ from PIL import Image, ImageOps, ImageFilter, ImageEnhance
 import torch
 from torchvision import transforms
 
+palette = [128, 64, 128, 244, 35, 232, 70, 70, 70, 102, 102, 156, 190, 153, 153, 153, 153, 153, 250, 170, 30,
+           220, 220, 0, 107, 142, 35, 152, 251, 152, 70, 130, 180, 220, 20, 60, 255, 0, 0, 0, 0, 142, 0, 0, 70,
+           0, 60, 100, 0, 80, 100, 0, 0, 230, 119, 11, 32]
+
+zero_pad = 256 * 3 - len(palette)
+
+def colorize_mask(mask):
+    new_mask = mask.convert('P')
+    new_mask.putpalette(palette)
+
+    return new_mask
+
 
 def crop(img, mask, size, ignore_value=255):
     w, h = img.size
@@ -13,7 +25,7 @@ def crop(img, mask, size, ignore_value=255):
     padh = size - h if h < size else 0
     img = ImageOps.expand(img, border=(0, 0, padw, padh), fill=0)
     mask = ImageOps.expand(mask, border=(0, 0, padw, padh), fill=ignore_value)
-
+    
     w, h = img.size
     x = random.randint(0, w - size)
     y = random.randint(0, h - size)
@@ -33,7 +45,7 @@ def hflip(img, mask, p=0.5):
 def normalize(img, mask=None):
     img = transforms.Compose([
         transforms.ToTensor(),
-        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        # transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
     ])(img)
     if mask is not None:
         mask = torch.from_numpy(np.array(mask)).long()

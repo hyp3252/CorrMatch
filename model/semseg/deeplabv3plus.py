@@ -29,7 +29,6 @@ class DeepLabV3Plus(nn.Module):
         self.reduce = nn.Sequential(nn.Conv2d(low_channels, 48, 1, bias=False),
                                     nn.BatchNorm2d(48),
                                     nn.ReLU(True))
-        # region - 11-23수업시작
         self.fuse = nn.Sequential(nn.Conv2d(high_channels // 8 + 48, 256, 3, padding=1, bias=False),
                                   nn.BatchNorm2d(256),
                                   nn.ReLU(True),
@@ -50,7 +49,7 @@ class DeepLabV3Plus(nn.Module):
             )
 
     def forward(self, x, need_fp=False, use_corr=False):
-        dict_return = {}
+        result_dict = {}
         h, w = x.shape[-2:]
 
         feats = self.backbone.base_forward(x)
@@ -64,15 +63,19 @@ class DeepLabV3Plus(nn.Module):
             out, out_fp = outs.chunk(2)
             if use_corr:
                 proj_feats = self.proj(c4) # 채널수 줄이는 연산
-                corr_out_dict = self.corr(proj_feats, out) # 
-                dict_return['corr_map'] = corr_out_dict['corr_map']
-                corr_out = corr_out_dict['out']
+                corr_out_dict = self.corr(proj_feats, out)
+                
+                result_dict['binary_norm_corr_map'] = corr_out_dict['binary_norm_corr_map']
+                
+                corr_out = corr_out_dict['corr_dec_out']
                 corr_out = F.interpolate(corr_out, size=(h, w), mode="bilinear", align_corners=True)
-                dict_return['corr_out'] = corr_out
-            dict_return['out'] = out
-            dict_return['out_fp'] = out_fp
+                
+                result_dict['corr_out'] = corr_out
+            
+            result_dict['out'] = out
+            result_dict['out_fp'] = out_fp
 
-            return dict_return
+            return result_dict
 
         feats_decode = self._decode(c1, c4)
         out = self.classifier(feats_decode)
@@ -80,12 +83,12 @@ class DeepLabV3Plus(nn.Module):
         if use_corr:
             proj_feats = self.proj(c4)
             corr_out_dict = self.corr(proj_feats, out)
-            dict_return['corr_map'] = corr_out_dict['corr_map']
-            corr_out = corr_out_dict['out']
+            result_dict['binary_norm_corr_map'] = corr_out_dict['binary_norm_corr_map']
+            corr_out = corr_out_dict['corr_dec_out']
             corr_out = F.interpolate(corr_out, size=(h, w), mode="bilinear", align_corners=True)
-            dict_return['corr_out'] = corr_out
-        dict_return['out'] = out
-        return dict_return
+            result_dict['corr_out'] = corr_out
+        result_dict['out'] = out
+        return result_dict
 
     def _decode(self, c1, c4):
         c4 = self.head(c4)
@@ -156,31 +159,44 @@ class Corr(nn.Module):
         self.conv1 = nn.Conv2d(256, self.nclass, kernel_size=1, stride=1, padding=0, bias=True)
         self.conv2 = nn.Conv2d(256, self.nclass, kernel_size=1, stride=1, padding=0, bias=True)
 
-    def forward(self, feature_in, out):
-        dict_return = {}
-        h_in, w_in = math.ceil(feature_in.shape[2] / (1)), math.ceil(feature_in.shape[3] / (1))
-        h_out, w_out = out.shape[2], out.shape[3]
-        out = F.interpolate(out.detach(), (h_in, w_in), mode='bilinear', align_corners=True)
-        feature = F.interpolate(feature_in, (h_in, w_in), mode='bilinear', align_corners=True)
-        f1 = rearrange(self.conv1(feature), 'n c h w -> n c (h w)')
-        f2 = rearrange(self.conv2(feature), 'n c h w -> n c (h w)')
-        out_temp = rearrange(out, 'n c h w -> n c (h w)')
+    # Encoder output & Decoder output
+    def forward(self, enc_out, dec_out):
+        result_dict = {}
+        
+        enc_height, enc_width = enc_out.shape[-2:]
+        dec_height, dec_width = dec_out.shape[-2:]
+        
+        dec_out = F.interpolate(dec_out.detach(), (enc_height, enc_width), mode='bilinear', align_corners=True)
+        # feature = F.interpolate(enc_out, (enc_height, enc_width), mode='bilinear', align_corners=True)
+        
+        f1 = rearrange(self.conv1(enc_out), 'n c h w -> n c (h w)')
+        f2 = rearrange(self.conv2(enc_out), 'n c h w -> n c (h w)')
+        dec_out_reshape = rearrange(dec_out, 'n c h w -> n c (h w)')
+        
         # 수식 4번
         corr_map = torch.matmul(f1.transpose(1, 2), f2) / torch.sqrt(torch.tensor(f1.shape[1]).float())
         corr_map = F.softmax(corr_map, dim=-1)
-        corr_map_sample = self.sample(corr_map.detach(), h_in, w_in)
-        dict_return['corr_map'] = self.normalize_corr_map(corr_map_sample, h_in, w_in, h_out, w_out)
+        
+        corr_map_sample = self.sample(corr_map.detach(), enc_height, enc_width)
+        # 7번 수식에서 C_hat
+        result_dict['binary_norm_corr_map'] = self.normalize_corr_map(corr_map_sample, enc_height, enc_width, dec_height, dec_width)
+        
         # 5번 수식
-        dict_return['out'] = rearrange(torch.matmul(out_temp, corr_map), 'n c (h w) -> n c h w', h=h_in, w=w_in)
-        return dict_return
+        result_dict['corr_dec_out'] = rearrange(torch.matmul(dec_out_reshape, corr_map), 'n c (h w) -> n c h w', h=enc_height, w=enc_width)
+        
+        return result_dict
+
 
     def sample(self, corr_map, h_in, w_in):
         index = torch.randint(0, h_in * w_in - 1, [128])
         corr_map_sample = corr_map[:, index.long(), :]
         return corr_map_sample
+    
+    
     # region - region propagation
     def normalize_corr_map(self, corr_map, h_in, w_in, h_out, w_out):
-        n, m, hw = corr_map.shape
+        n, m = corr_map.shape[:2]
+        
         corr_map = rearrange(corr_map, 'n m (h w) -> (n m) 1 h w', h=h_in, w=w_in)
         corr_map = F.interpolate(corr_map, (h_out, w_out), mode='bilinear', align_corners=True)
 
@@ -189,6 +205,7 @@ class Corr(nn.Module):
         range_ = torch.max(corr_map, dim=1, keepdim=True)[0] - torch.min(corr_map, dim=1, keepdim=True)[0]
         temp_map = ((- torch.min(corr_map, dim=1, keepdim=True)[0]) + corr_map) / range_
         corr_map = (temp_map > 0.5)
-        # 7번 수식에서 C_hat
+        
         norm_corr_map = rearrange(corr_map, '(n m) (h w) -> n m h w', n=n, m=m, h=h_out, w=w_out)
+        
         return norm_corr_map
